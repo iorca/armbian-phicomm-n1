@@ -1,0 +1,102 @@
+name: Build SlimKVM for N1 (ARM64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/build-slimkvm-n1.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout SlimKVM source
+        uses: actions/checkout@v4
+        with:
+          repository: iorca/slimkvm-n1-build
+          path: slimkvm
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache: true
+          cache-dependency-path: slimkvm/go.sum
+
+      - name: Install aarch64 cross toolchain + ARM64 libs
+        run: |
+          set -e
+          sudo apt-get update -y
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu qemu-user-static binfmt-support
+          sudo dpkg --add-architecture arm64
+          sudo tee /etc/apt/sources.list.d/ubuntu.sources > /dev/null <<'EOF'
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu
+Suites: noble noble-updates noble-backports
+Components: main universe restricted multiverse
+Architectures: amd64
+
+Types: deb
+URIs: http://ports.ubuntu.com/ubuntu-ports
+Suites: noble noble-updates noble-backports noble-security
+Components: main universe restricted multiverse
+Architectures: arm64
+EOF
+          sudo apt-get update -y
+          sudo apt-get install -y libturbojpeg0-dev:arm64 libx264-dev:arm64
+          SYSROOT=$PWD/sysroot
+          mkdir -p $SYSROOT/usr/{lib,include}
+          cp /usr/include/turbojpeg.h /usr/include/x264.h $SYSROOT/usr/include/
+          find /usr/lib/aarch64-linux-gnu \( -name 'libturbojpeg*' -o -name 'libx264*' \) | while read f; do
+            cp "$f" $SYSROOT/usr/lib/
+          done
+          for lib in libjpeg.so.8 libz.so.1 libgcc_s.so.1 libc.so.6 libm.so.6 libpthread.so.0; do
+            find /usr/lib/aarch64-linux-gnu -name "${lib}*" 2>/dev/null | head -1 | while read f; do
+              cp "$f" $SYSROOT/usr/lib/
+            done
+          done
+          echo "SYSROOT=$SYSROOT" >> $GITHUB_ENV
+
+      - name: Build frontend
+        run: |
+          cd slimkvm/web
+          npm install
+          npm run build
+
+      - name: Cross-compile Go backend (ARM64)
+        run: |
+          cd slimkvm
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
+            go build -trimpath -ldflags='-s -w' \
+            -o bin/slimkvm-arm64 ./cmd/slimkvm
+
+      - name: Cross-compile H.264 encoder (ARM64)
+        run: |
+          cd slimkvm
+          make -C encoder -f Makefile.aarch64 SYSROOT=${{ env.SYSROOT }}
+
+      - name: Package
+        run: |
+          cd slimkvm
+          mkdir -p dist/slimkvm/etc/init.d
+          cp bin/slimkvm-arm64 dist/slimkvm/slimkvm
+          cp bin/slimkvm-h264-arm64 dist/slimkvm/slimkvm-h264
+          cp -r web/dist dist/slimkvm/web
+          cp config.yaml.example dist/slimkvm/config.yaml.example
+          cp deploy/rk3506/setup-gadget.sh dist/slimkvm/setup-gadget.sh
+          cp deploy/rk3506/etc/init.d/S40slimkvm-network dist/slimkvm/etc/init.d/
+          cp deploy/rk3506/etc/init.d/S95slimkvm dist/slimkvm/etc/init.d/
+          tar -czf dist/slimkvm-arm64.tar.gz -C dist slimkvm
+          echo "PACKAGE=slimkvm/dist/slimkvm-arm64.tar.gz" >> $GITHUB_ENV
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: slimkvm-arm64
+          path: ${{ env.PACKAGE }}
+          retention-days: 30
